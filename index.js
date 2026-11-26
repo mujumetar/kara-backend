@@ -47,8 +47,15 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use(express.json({ limit: "20mb" }));
+app.use(express.json({ limit: "20mb", verify: (req, res, buf) => { req.rawBody = buf; } }));
 app.use(express.urlencoded({ extended: true, limit: "20mb" }));
+
+// API data changes whenever the admin edits a product — never let a browser or proxy
+// reuse an old copy without checking (ETag still makes unchanged responses cheap).
+app.use((req, res, next) => {
+  if (req.method === "GET" && req.path.startsWith("/api/")) res.setHeader("Cache-Control", "no-cache");
+  next();
+});
 
 // Ensure DB is connected before every request
 app.use(async (req, res, next) => {
@@ -61,8 +68,19 @@ app.use(async (req, res, next) => {
   }
 });
 
+// One-time start-up jobs (e.g. connecting the Telegram bot). Each job caches itself per instance.
+const bootTasks = [];
+app.use(async (req, res, next) => {
+  for (const task of bootTasks) {
+    try { await task(); } catch (e) { console.error("boot task:", e.message); }
+  }
+  next();
+});
+
 /* ================= CONFIG ================= */
 const JWT_SECRET = process.env.JWT_SECRET || "flipkart_secret";
+if (!process.env.JWT_SECRET) console.warn("WARNING: JWT_SECRET env var not set — using the built-in fallback. Set it in Vercel.");
+const SITE_URL = (process.env.SITE_URL || "https://www.sndropshipping.com").replace(/\/$/, "");
 
 // Lazy-initialize Twilio — only when SMS is actually needed
 let _twilioClient = null;
@@ -119,7 +137,10 @@ const getRazorpay = () => {
 const UserSchema = new mongoose.Schema({
   name: String,
   email: { type: String, unique: true },
-  password: String,
+  password: { type: String, select: false },
+  resetCodeHash: { type: String, select: false },
+  resetCodeExpires: { type: Date, select: false },
+  resetAttempts: { type: Number, default: 0, select: false },
   phone: String,
   role: { type: String, default: "user" },
   isBanned: { type: Boolean, default: false },
@@ -199,15 +220,29 @@ const OrderSchema = new mongoose.Schema({
     sourceUrl: String
   }],
   address: Object,
+  orderNumber: { type: String, index: true },
+  subtotal: Number,
+  codFee: { type: Number, default: 0 },
   totalCost: { type: Number, default: 0 },
   profit: { type: Number, default: 0 },
   paymentId: String,
+  paymentMethod: { type: String, enum: ["online", "cod"], default: "online" },
+  paymentStatus: { type: String, enum: ["Pending", "Paid", "COD", "Failed", "Refunded", "Refund pending"], default: "Pending" },
+  razorpayOrderId: { type: String, index: true },
+  razorpayPaymentId: String,
+  refundId: String,
+  lastPaymentError: String,
   totalAmount: { type: Number, required: true },
   status: {
     type: String,
-    enum: ["Pending", "Processing", "Confirmed", "Shipped", "Delivered"],
+    enum: ["Pending", "Confirmed", "Processing", "Shipped", "Delivered", "Cancelled"],
     default: "Pending"
-  }
+  },
+  statusHistory: [{ status: String, note: String, at: { type: Date, default: Date.now } }],
+  trackingNumber: String,
+  courier: String,
+  cancelReason: String,
+  stockDeducted: { type: Boolean, default: false }
 }, { timestamps: true });
 
 const Order = mongoose.models.Order || mongoose.model("Order", OrderSchema);
@@ -275,7 +310,7 @@ const auth = async (req, res, next) => {
     const user = await User.findById(decoded.id);
     if (!user) return res.status(401).json({ message: "User not found" });
     if (user.isBanned) return res.status(403).json({ message: "User is banned" });
-    req.user = { id: user._id };
+    req.user = { id: user._id, role: user.role };
     next();
   } catch (err) {
     res.status(401).json({ message: "Invalid token" });
@@ -284,10 +319,7 @@ const auth = async (req, res, next) => {
 
 const adminAuth = async (req, res, next) => {
   try {
-    await dbConnect();
-    const user = await User.findById(req.user.id);
-    if (!user || user.role !== "admin")
-      return res.status(403).json({ message: "Admin only" });
+    if (req.user?.role !== "admin") return res.status(403).json({ message: "Admin only" });
     next();
   } catch (err) {
     res.status(500).json({ message: "Admin auth failed" });
@@ -307,6 +339,13 @@ const sendEmail = async ({ to, subject, html }) => {
   await mailer.sendMail({ from: `"Kara Store" <no-reply@karaenterprises.com>`, to, subject, html });
 };
 
+/* ================= ACCOUNTS, CHECKOUT, PAYMENTS, ORDERS ================= */
+// Hooks let the Telegram bot hear about orders without commerce.js knowing about Telegram
+const hooks = { orderConfirmed: [], orderCancelled: [] };
+const commerce = require("./commerce")(app, {
+  User, Product, Order, EmailTemplate, auth, adminAuth, sendEmail, getRazorpay, renderTemplate, upload, JWT_SECRET, SITE_URL, hooks,
+});
+
 /* ================= ROUTES ================= */
 /* ---------- HEALTH CHECK ---------- */
 app.get("/api/health", async (req, res) => {
@@ -319,55 +358,8 @@ app.get("/api/health", async (req, res) => {
 });
 
 /* ---------- AUTH ---------- */
-app.post("/api/register", async (req, res) => {
-  try {
-    await dbConnect();
-    const hashed = await bcrypt.hash(req.body.password, 10);
-    const user = await User.create({ ...req.body, password: hashed });
-
-    // WELCOME EMAIL
-    try {
-      const template = await EmailTemplate.findOne({ key: "welcomeuser", isActive: true });
-      if (template) {
-        const html = renderTemplate(template.html, {
-          name: user.name || "Customer",
-          websiteUrl: "https://karaenterprises.com",
-          year: new Date().getFullYear()
-        });
-        await sendEmail({ to: user.email, subject: template.subject, html });
-      }
-    } catch (emailError) {
-      console.error("WELCOME EMAIL ERROR:", emailError);
-    }
-
-    res.json(user);
-  } catch (error) {
-    console.error("REGISTER ERROR:", error);
-    if (error.code === 11000) res.status(400).json({ message: "Email already exists" });
-    else res.status(500).json({ message: "Failed to register user", detail: error.message });
-  }
-});
-
-app.post("/api/login", async (req, res) => {
-  try {
-    await dbConnect();
-    console.log("Login payload:", req.body);
-
-    const user = await User.findOne({ email: req.body.email });
-    if (!user) return res.status(400).json({ message: "User not found" });
-    if (user.isBanned) return res.status(403).json({ message: "Your account is banned" });
-
-    const match = await bcrypt.compare(req.body.password, user.password);
-    if (!match) return res.status(400).json({ message: "Wrong password" });
-
-    const token = jwt.sign({ id: user._id }, JWT_SECRET, { expiresIn: "7d" });
-    res.json({ token, user });
-  } catch (error) {
-    console.error("LOGIN ERROR:", error);
-    res.status(500).json({ message: error.message });
-  }
-});
-
+// POST /api/register → commerce.js
+// POST /api/login → commerce.js
 app.get("/api/admin/users", auth, adminAuth, async (req, res) => {
   try {
     const { search } = req.query;
@@ -614,29 +606,8 @@ app.post("/api/admin/email/payment-reminder", auth, adminAuth, async (req, res) 
 
 
 /* ================= PROFILE ================= */
-app.get("/api/profile", auth, async (req, res) => {
-  try {
-    const user = await User.findById(req.user.id);
-    const orders = await Order.find({ userId: req.user.id });
-    res.json({ ...user.toObject(), orders });
-  } catch (error) {
-    console.error(error);
-    res.status(500).json({ message: "Failed to fetch profile" });
-  }
-});
-
-app.put("/api/profile", auth, upload.single("profileImage"), async (req, res) => {
-  try {
-    const update = { ...req.body };
-    if (req.file) update.profileImage = req.file.path;
-    const user = await User.findByIdAndUpdate(req.user.id, update, { new: true });
-    res.json(user);
-  } catch (error) {
-    console.error(error);
-    res.status(500).json({ message: "Failed to update profile" });
-  }
-});
-
+// GET /api/profile → commerce.js
+// PUT /api/profile → commerce.js
 /* ================= CATEGORIES ================= */
 app.post("/api/categories", auth, adminAuth, async (req, res) => {
   try {
@@ -803,7 +774,8 @@ app.post("/api/products/:id/review", auth, async (req, res) => {
     // Ensure user purchased this product
     const order = await Order.findOne({
       userId: req.user.id,
-      "products._id": req.params.id
+      "products._id": req.params.id,
+      status: { $nin: ["Pending", "Cancelled"] }
     });
     if (!order) return res.status(403).json({ message: "Only purchased products can be reviewed" });
 
@@ -922,10 +894,38 @@ app.delete("/api/products/:id", auth, adminAuth, async (req, res) => {
 
 /* ================= CART ================= */
 
+// Cart lines store a snapshot when added; always show the product's *current*
+// title, photo and price, and drop products that were deleted.
+async function freshCart(user) {
+  const ids = (user.cart || []).map((i) => i.productId).filter((id) => mongoose.isValidObjectId(id));
+  const products = await Product.find({ _id: { $in: ids } }).select("title price images stock");
+  const byId = Object.fromEntries(products.map((p) => [String(p._id), p]));
+  let changed = false;
+  const kept = [];
+  for (const item of user.cart || []) {
+    const p = byId[item.productId];
+    if (!p) { changed = true; continue; }
+    const image = p.images?.[0] || item.image;
+    if (item.title !== p.title || item.price !== p.price || item.image !== image) {
+      item.title = p.title; item.price = p.price; item.image = image;
+      changed = true;
+    }
+    kept.push(item);
+  }
+  if (changed) {
+    user.cart = kept;
+    await user.save();
+  }
+  return user.cart.map((i) => {
+    const p = byId[i.productId];
+    return { ...i.toObject(), stock: typeof p?.stock === "number" ? p.stock : null };
+  });
+}
+
 app.get("/api/cart", auth, async (req, res) => {
   try {
     const user = await User.findById(req.user.id);
-    res.json(user.cart || []);
+    res.json(await freshCart(user));
   } catch (error) {
     console.error(error);
     res.status(500).json({ message: "Failed to fetch cart" });
@@ -940,6 +940,8 @@ app.post("/api/cart/add", auth, async (req, res) => {
     // Price always comes from the DB, never from the client
     const dbProduct = await Product.findById(product?._id);
     if (!dbProduct) return res.status(404).json({ message: "Product not found" });
+    if (typeof dbProduct.stock === "number" && dbProduct.stock <= 0) return res.status(400).json({ message: "Sorry, this product is out of stock" });
+    if (dbProduct.sizes?.length && !size) return res.status(400).json({ message: "Please choose a size" });
     const key = `${dbProduct._id}|${size}|${color}`;
     const user = await User.findById(req.user.id);
     const existing = user.cart.find((p) => (p.key || `${p.productId}||`) === key);
@@ -956,7 +958,7 @@ app.post("/api/cart/add", auth, async (req, res) => {
         color,
       });
     await user.save();
-    res.json(user.cart);
+    res.json(await freshCart(user));
   } catch (error) {
     console.error(error);
     res.status(500).json({ message: "Failed to add to cart" });
@@ -972,7 +974,7 @@ app.put("/api/cart/update", auth, async (req, res) => {
     if (!item) return res.status(404).json({ message: "Item not found" });
     item.quantity = quantity;
     await user.save();
-    res.json(user.cart);
+    res.json(await freshCart(user));
   } catch (error) {
     console.error(error);
     res.status(500).json({ message: "Failed to update cart" });
@@ -986,7 +988,7 @@ app.delete("/api/cart/remove", auth, async (req, res) => {
     const user = await User.findById(req.user.id);
     user.cart = user.cart.filter((p) => (key ? p.key !== key : p.productId !== productId));
     await user.save();
-    res.json(user.cart);
+    res.json(await freshCart(user));
   } catch (error) {
     console.error(error);
     res.status(500).json({ message: "Failed to remove from cart" });
@@ -1076,150 +1078,11 @@ app.delete("/api/slider/:id", auth, adminAuth, async (req, res) => {
 });
 
 /* ================= RAZORPAY ================= */
-app.post("/api/payment/cod", auth, async (req, res) => {
-  try {
-    const { orderId } = req.body;
-    const order = await Order.findByIdAndUpdate(
-      orderId,
-      { paymentId: "COD", status: "Confirmed" },
-      { new: true }
-    );
-    if (!order) return res.status(404).json({ message: "Order not found" });
-    await User.findByIdAndUpdate(order.userId, { cart: [] });
-    res.json({ success: true, order });
-  } catch (error) {
-    console.error(error);
-    res.status(500).json({ message: "COD confirmation failed" });
-  }
-});
-
-app.post("/api/payment/create-order", auth, async (req, res) => {
-  try {
-    const { orderId } = req.body;
-
-    const order = await Order.findById(orderId);
-    if (!order) return res.status(404).json({ message: "Order not found" });
-
-    const rzp = getRazorpay();
-    const razorpayOrder = await rzp.orders.create({
-      amount: Math.round(order.totalAmount * 100),
-      currency: "INR",
-      receipt: `rcpt_${order._id.toString().slice(-8)}`
-    });
-
-    res.json({
-      razorpayOrderId: razorpayOrder.id,
-      amount: order.totalAmount,
-      currency: "INR"
-    });
-  } catch (error) {
-    console.error("Razorpay create-order error:", error?.error || error?.message || error);
-    res.status(500).json({
-      message: "Failed to create Razorpay order",
-      detail: error?.error?.description || error?.message || "Unknown error"
-    });
-  }
-});
-
-app.post("/api/payment/verify", auth, async (req, res) => {
-  try {
-    const {
-      razorpay_order_id,
-      razorpay_payment_id,
-      razorpay_signature,
-      orderId
-    } = req.body;
-
-    const expected = crypto
-      .createHmac("sha256", process.env.RAZORPAY_SECRET || "9oRhO0RA8UZeq8DW78bVupv3")
-      .update(razorpay_order_id + "|" + razorpay_payment_id)
-      .digest("hex");
-
-    if (expected !== razorpay_signature) {
-      return res.status(400).json({ message: "Payment verification failed" });
-    }
-
-    // ✅ UPDATE ORDER
-    const order = await Order.findByIdAndUpdate(
-      orderId,
-      {
-        paymentId: razorpay_payment_id,
-        status: "Processing"
-      },
-      { new: true }
-    );
-
-    // clear cart
-    await User.findByIdAndUpdate(order.userId, { cart: [] });
-
-    res.json({ success: true, order });
-  } catch (error) {
-    console.error(error);
-    res.status(500).json({ message: "Payment verification failed" });
-  }
-});
-
-
+// POST /api/payment/cod → commerce.js
+// POST /api/payment/create-order → commerce.js
+// POST /api/payment/verify → commerce.js
 /* ================= CHECKOUT ================= */
-app.post("/api/checkout", auth, async (req, res) => {
-  try {
-    const { address } = req.body;
-    const user = await User.findById(req.user.id);
-
-    if (!user.cart || user.cart.length === 0) {
-      return res.status(400).json({ message: "Cart empty" });
-    }
-
-    // Re-read live prices + hidden cost so every order records its exact profit
-    const ids = user.cart.map(i => i.productId);
-    const dbProducts = await Product.find({ _id: { $in: ids } }).select("+costPrice +sourceUrl");
-    const byId = Object.fromEntries(dbProducts.map(p => [String(p._id), p]));
-
-    const products = user.cart
-      .filter(item => byId[item.productId])
-      .map(item => {
-        const p = byId[item.productId];
-        return {
-          _id: item.productId,
-          title: p.title,
-          price: Number(p.price),
-          quantity: Number(item.quantity),
-          image: p.images?.[0],
-          size: item.size || "",
-          color: item.color || "",
-          costPrice: p.costPrice ?? p.wholesalePrice ?? null,
-          sourceUrl: p.sourceUrl || null
-        };
-      });
-    if (!products.length) return res.status(400).json({ message: "Products in your cart are no longer available" });
-
-    const totalAmount = products.reduce((sum, p) => sum + p.price * p.quantity, 0);
-    const totalCost = products.reduce((sum, p) => sum + (p.costPrice ?? p.price) * p.quantity, 0);
-
-    // ✅ CREATE ORDER FIRST (Pending)
-    const order = await Order.create({
-      userId: user._id,
-      products,
-      address,
-      totalAmount,
-      totalCost,
-      profit: Math.round((totalAmount - totalCost) * 100) / 100,
-      status: "Pending",
-      paymentId: null
-    });
-
-    res.json({
-      success: true,
-      orderId: order._id,
-      amount: totalAmount
-    });
-  } catch (error) {
-    console.error(error);
-    res.status(500).json({ message: "Checkout failed" });
-  }
-});
-
-
+// POST /api/checkout → commerce.js
 // supercoins---=============================================
 
 app.patch("/api/admin/users/:id/supercoins", auth, adminAuth, async (req, res) => {
@@ -1255,74 +1118,9 @@ app.patch("/api/admin/users/:id/supercoins", auth, adminAuth, async (req, res) =
 
 
 /* ================= ORDERS ================= */
-app.get("/api/orders", auth, async (req, res) => {
-  try {
-    res.json(await Order.find({ userId: req.user.id }));
-  } catch (error) {
-    console.error(error);
-    res.status(500).json({ message: "Failed to fetch orders" });
-  }
-});
-app.get("/api/admin/orders", auth, adminAuth, async (req, res) => {
-  try {
-    const { search } = req.query;
-    let filter = {};
-    if (search) {
-      filter.userId = { $regex: search, $options: 'i' };
-    }
-    res.json(await Order.find(filter).sort({ createdAt: -1 }).populate('userId', 'name email'));
-  } catch (error) {
-    console.error(error);
-    res.status(500).json({ message: "Failed to fetch admin orders" });
-  }
-});
-
-app.patch("/api/admin/orders/:id/status", auth, adminAuth, async (req, res) => {
-  try {
-    const { status } = req.body;
-
-    const allowed = ["Pending", "Processing", "Confirmed", "Shipped", "Delivered"];
-    if (!allowed.includes(status))
-      return res.status(400).json({ message: "Invalid status" });
-
-    const order = await Order.findByIdAndUpdate(
-      req.params.id,
-      { status },
-      { new: true }
-    );
-
-    if (!order) return res.status(404).json({ message: "Order not found" });
-
-    // Send status update email if applicable (e.g., Shipped, Delivered)
-    if (['Shipped', 'Delivered'].includes(status)) {
-      const user = await User.findById(order.userId);
-      if (user) {
-        const key = status === 'Shipped' ? 'orderShipped' : 'orderDelivered';
-        const template = await EmailTemplate.findOne({ key, isActive: true });
-        if (template) {
-          const html = renderTemplate(template.html, {
-            name: user.name,
-            orderId: order._id.toString(),
-            status
-          });
-          await sendEmail({
-            to: user.email,
-            subject: template.subject,
-            html
-          });
-        }
-      }
-    }
-
-    res.json(order);
-  } catch (error) {
-    console.error(error);
-    res.status(500).json({ message: "Failed to update order status" });
-  }
-});
-
-
-
+// GET /api/orders → commerce.js
+// GET /api/admin/orders → commerce.js
+// PATCH /api/admin/orders/:id/status → commerce.js
 app.delete("/api/admin/orders/:id", auth, adminAuth, async (req, res) => {
   try {
     await Order.findByIdAndDelete(req.params.id);
@@ -1339,6 +1137,7 @@ app.get("/api/admin/stats", auth, adminAuth, async (req, res) => {
     const totalUsers = await User.countDocuments();
     const totalOrders = await Order.countDocuments();
     const totalRevenue = await Order.aggregate([
+      { $match: { status: { $nin: ["Pending", "Cancelled"] } } },
       {
         $group: {
           _id: null,
@@ -1347,9 +1146,9 @@ app.get("/api/admin/stats", auth, adminAuth, async (req, res) => {
       }
     ]);
 
-    const pendingOrders = await Order.countDocuments({ status: "Pending" });
+    const pendingOrders = await Order.countDocuments({ status: { $in: ["Confirmed", "Processing"] } });
     const profitAgg = await Order.aggregate([
-      { $match: { status: { $ne: "Pending" } } },
+      { $match: { status: { $nin: ["Pending", "Cancelled"] } } },
       { $group: { _id: null, profit: { $sum: "$profit" }, revenue: { $sum: "$totalAmount" } } }
     ]);
     const importedProducts = await Product.countDocuments({ sourceUrl: { $ne: null } });
@@ -1370,7 +1169,7 @@ app.get("/api/admin/stats", auth, adminAuth, async (req, res) => {
 
 /* ================= RESELLER: IMPORT FROM LINK ================= */
 const MARGIN_MIN = Number(process.env.MARGIN_MIN || 20);
-const MARGIN_MAX = Number(process.env.MARGIN_MAX || 30);
+const MARGIN_MAX = Number(process.env.MARGIN_MAX || 100);
 const sellingPrice = (cost, margin) => Math.ceil(cost * (1 + margin / 100));
 
 // Admin product list including hidden reseller fields
@@ -1399,88 +1198,107 @@ app.post("/api/admin/import/preview", auth, adminAuth, async (req, res) => {
 });
 
 // Step 2 — publish with a margin; the selling price is computed server-side
+// Shared by the admin panel and the Telegram bot
+class HttpError extends Error { constructor(status, message) { super(message); this.status = status; } }
+
+async function publishProduct(b) {
+  const cost = Number(b.costPrice);
+  if (!b.title || !cost || cost <= 0) throw new HttpError(400, "Title and supplier price are required");
+  const margin = Math.min(MARGIN_MAX, Math.max(MARGIN_MIN, Number(b.marginPercent) || MARGIN_MIN));
+  const price = sellingPrice(cost, margin);
+
+  let images = (Array.isArray(b.images) ? b.images : []).filter(Boolean).slice(0, 8);
+  // Copy supplier images to our Cloudinary so they never break or reveal the source
+  if (b.rehostImages !== false) {
+    images = await Promise.all(images.map(async (src) => {
+      if (String(src).includes("res.cloudinary.com")) return src;
+      try {
+        const up = await cloudinary.uploader.upload(src, { folder: "imported" });
+        return up.secure_url;
+      } catch (e) {
+        console.error("Rehost failed, keeping original:", e.message);
+        return src;
+      }
+    }));
+  }
+
+  if (b.category) {
+    const exists = await Category.findOne({ name: b.category });
+    if (!exists) await Category.create({ name: b.category, subcategories: b.subcategory ? [b.subcategory] : [] });
+    else if (b.subcategory && !exists.subcategories.includes(b.subcategory)) {
+      exists.subcategories.push(b.subcategory);
+      await exists.save();
+    }
+  }
+
+  const doc = {
+    title: String(b.title).slice(0, 200),
+    description: b.description || "",
+    images,
+    category: b.category || "",
+    subcategory: b.subcategory || "",
+    stock: b.stock === 0 ? 0 : Number(b.stock) || 100,
+    sizes: Array.isArray(b.sizes) ? b.sizes.filter(Boolean) : [],
+    colors: Array.isArray(b.colors) ? b.colors.filter(Boolean) : [],
+    price,
+    mrp: Number(b.mrp) > price ? Number(b.mrp) : null,
+    wholesalePrice: cost,
+    costPrice: cost,
+    marginPercent: margin,
+    sourceUrl: b.sourceUrl || null,
+    sourcePlatform: b.sourcePlatform || null,
+  };
+
+  const product = b.productId
+    ? await Product.findByIdAndUpdate(b.productId, doc, { new: true })
+    : await Product.create(doc);
+  return { product, price, profitPerUnit: price - cost, margin };
+}
+
+async function setProductMargin(id, marginPercent, costPrice) {
+  const p = await Product.findById(id).select("+costPrice +marginPercent");
+  if (!p) throw new HttpError(404, "Product not found");
+  const cost = Number(costPrice) || p.costPrice || p.wholesalePrice;
+  if (!cost) throw new HttpError(400, "This product has no supplier price set");
+  const margin = Math.min(MARGIN_MAX, Math.max(MARGIN_MIN, Number(marginPercent) || MARGIN_MIN));
+  p.costPrice = cost;
+  p.wholesalePrice = cost;
+  p.marginPercent = margin;
+  p.price = sellingPrice(cost, margin);
+  await p.save();
+  return { product: p, price: p.price, margin, cost };
+}
+
 app.post("/api/admin/import/publish", auth, adminAuth, async (req, res) => {
   try {
-    const b = req.body;
-    const cost = Number(b.costPrice);
-    if (!b.title || !cost || cost <= 0) return res.status(400).json({ message: "Title and supplier price are required" });
-    const margin = Math.min(MARGIN_MAX, Math.max(MARGIN_MIN, Number(b.marginPercent) || MARGIN_MIN));
-    const price = sellingPrice(cost, margin);
-
-    let images = (Array.isArray(b.images) ? b.images : []).filter(Boolean).slice(0, 8);
-    // Copy supplier images to our Cloudinary so they never break or reveal the source
-    if (b.rehostImages !== false) {
-      images = await Promise.all(images.map(async (src) => {
-        if (String(src).includes("res.cloudinary.com")) return src;
-        try {
-          const up = await cloudinary.uploader.upload(src, { folder: "imported" });
-          return up.secure_url;
-        } catch (e) {
-          console.error("Rehost failed, keeping original:", e.message);
-          return src;
-        }
-      }));
-    }
-
-    if (b.category) {
-      const exists = await Category.findOne({ name: b.category });
-      if (!exists) await Category.create({ name: b.category, subcategories: b.subcategory ? [b.subcategory] : [] });
-      else if (b.subcategory && !exists.subcategories.includes(b.subcategory)) {
-        exists.subcategories.push(b.subcategory);
-        await exists.save();
-      }
-    }
-
-    const doc = {
-      title: String(b.title).slice(0, 200),
-      description: b.description || "",
-      images,
-      category: b.category || "",
-      subcategory: b.subcategory || "",
-      stock: Number(b.stock) || 100,
-      sizes: Array.isArray(b.sizes) ? b.sizes.filter(Boolean) : [],
-      colors: Array.isArray(b.colors) ? b.colors.filter(Boolean) : [],
-      price,
-      mrp: Number(b.mrp) > price ? Number(b.mrp) : null,
-      wholesalePrice: cost,
-      costPrice: cost,
-      marginPercent: margin,
-      sourceUrl: b.sourceUrl || null,
-      sourcePlatform: b.sourcePlatform || null,
-    };
-
-    const product = b.productId
-      ? await Product.findByIdAndUpdate(b.productId, doc, { new: true })
-      : await Product.create(doc);
-    res.json({ success: true, product, price, profitPerUnit: price - cost, margin });
+    res.json({ success: true, ...(await publishProduct(req.body)) });
   } catch (error) {
+    if (error.status) return res.status(error.status).json({ message: error.message });
     console.error("IMPORT PUBLISH:", error);
     res.status(500).json({ message: "Failed to publish product", detail: error.message });
   }
 });
 
-// Change the margin on an existing product (clamped to 20–30%)
+// Change the margin on an existing product (clamped to MARGIN_MIN–MARGIN_MAX, default 20–100%)
 app.patch("/api/admin/products/:id/margin", auth, adminAuth, async (req, res) => {
   try {
-    const p = await Product.findById(req.params.id).select("+costPrice +marginPercent");
-    if (!p) return res.status(404).json({ message: "Product not found" });
-    const cost = Number(req.body.costPrice) || p.costPrice || p.wholesalePrice;
-    if (!cost) return res.status(400).json({ message: "This product has no supplier price set" });
-    const margin = Math.min(MARGIN_MAX, Math.max(MARGIN_MIN, Number(req.body.marginPercent) || MARGIN_MIN));
-    p.costPrice = cost;
-    p.wholesalePrice = cost;
-    p.marginPercent = margin;
-    p.price = sellingPrice(cost, margin);
-    await p.save();
-    res.json({ success: true, price: p.price, margin });
+    const r = await setProductMargin(req.params.id, req.body.marginPercent, req.body.costPrice);
+    res.json({ success: true, price: r.price, margin: r.margin });
   } catch (error) {
+    if (error.status) return res.status(error.status).json({ message: error.message });
     console.error(error);
     res.status(500).json({ message: "Failed to update margin" });
   }
 });
 
+/* ================= TELEGRAM BOT ================= */
+require("./telegram")(app, {
+  User, Product, Order, auth, adminAuth, cloudinary, importFromUrl, publishProduct, setProductMargin,
+  commerce, hooks, bootTasks, SITE_URL, MARGIN_MIN, MARGIN_MAX, sellingPrice,
+});
+
 /* ================= SEED ================= */
-app.get("/api/seed", async (req, res) => {
+app.get("/api/seed", auth, adminAuth, async (req, res) => {
   try {
     const count = await Product.countDocuments();
     if (count > 0) return res.json({ message: `Already has ${count} products. Skipping seed.` });
