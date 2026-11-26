@@ -12,6 +12,7 @@ const nodemailer = require("nodemailer");
 const cors = require("cors");
 const serverless = require("serverless-http");
 require('dotenv').config();
+const { importFromUrl } = require("./importer");
 const app = express();
 
 /* ================= BULLETPROOF CORS MIDDLEWARE ================= */
@@ -126,11 +127,14 @@ const UserSchema = new mongoose.Schema({
   supercoins: { type: Number, default: 0 },
   addresses: { type: Array, default: [] },
   cart: [{
+    key: String, // productId|size|color — one line per variant
     productId: String,
     title: String,
     price: Number,
     quantity: { type: Number, default: 1 },
-    image: String
+    image: String,
+    size: String,
+    color: String
   }]
 }, { timestamps: true });
 
@@ -146,6 +150,12 @@ const ProductSchema = new mongoose.Schema({
   title: { type: String, required: true },
   price: { type: Number, required: true },
   wholesalePrice: { type: Number, default: null },
+  mrp: { type: Number, default: null },
+  // Reseller fields — never sent to the public storefront (select:false)
+  costPrice: { type: Number, default: null, select: false },
+  marginPercent: { type: Number, default: null, select: false },
+  sourceUrl: { type: String, default: null, select: false },
+  sourcePlatform: { type: String, default: null, select: false },
   images: [String],
   category: String,
   subcategory: String,
@@ -181,9 +191,16 @@ const OrderSchema = new mongoose.Schema({
     _id: String,
     title: String,
     price: Number,
-    quantity: Number
+    quantity: Number,
+    image: String,
+    size: String,
+    color: String,
+    costPrice: Number,
+    sourceUrl: String
   }],
   address: Object,
+  totalCost: { type: Number, default: 0 },
+  profit: { type: Number, default: 0 },
   paymentId: String,
   totalAmount: { type: Number, required: true },
   status: {
@@ -918,17 +935,25 @@ app.get("/api/cart", auth, async (req, res) => {
 
 app.post("/api/cart/add", auth, async (req, res) => {
   try {
-    const { product } = req.body;
+    const { product, quantity = 1, size = "", color = "" } = req.body;
+    const qty = Math.max(1, Math.min(50, Number(quantity) || 1));
+    // Price always comes from the DB, never from the client
+    const dbProduct = await Product.findById(product?._id);
+    if (!dbProduct) return res.status(404).json({ message: "Product not found" });
+    const key = `${dbProduct._id}|${size}|${color}`;
     const user = await User.findById(req.user.id);
-    const existing = user.cart.find((p) => p.productId === product._id);
-    if (existing) existing.quantity += 1;
+    const existing = user.cart.find((p) => (p.key || `${p.productId}||`) === key);
+    if (existing) existing.quantity += qty;
     else
       user.cart.push({
-        productId: product._id,
-        title: product.title,
-        price: product.price,
-        image: product.images?.[0],
-        quantity: 1,
+        key,
+        productId: String(dbProduct._id),
+        title: dbProduct.title,
+        price: dbProduct.price,
+        image: dbProduct.images?.[0],
+        quantity: qty,
+        size,
+        color,
       });
     await user.save();
     res.json(user.cart);
@@ -941,9 +966,9 @@ app.post("/api/cart/add", auth, async (req, res) => {
 // Update cart quantity
 app.put("/api/cart/update", auth, async (req, res) => {
   try {
-    const { productId, quantity } = req.body;
+    const { productId, key, quantity } = req.body;
     const user = await User.findById(req.user.id);
-    const item = user.cart.find((p) => p.productId === productId);
+    const item = user.cart.find((p) => (key ? p.key === key : p.productId === productId));
     if (!item) return res.status(404).json({ message: "Item not found" });
     item.quantity = quantity;
     await user.save();
@@ -957,9 +982,9 @@ app.put("/api/cart/update", auth, async (req, res) => {
 // Remove a single cart item
 app.delete("/api/cart/remove", auth, async (req, res) => {
   try {
-    const { productId } = req.body;
+    const { productId, key } = req.body;
     const user = await User.findById(req.user.id);
-    user.cart = user.cart.filter((p) => p.productId !== productId);
+    user.cart = user.cart.filter((p) => (key ? p.key !== key : p.productId !== productId));
     await user.save();
     res.json(user.cart);
   } catch (error) {
@@ -1145,17 +1170,31 @@ app.post("/api/checkout", auth, async (req, res) => {
       return res.status(400).json({ message: "Cart empty" });
     }
 
-    const products = user.cart.map(item => ({
-      _id: item.productId,
-      title: item.title,
-      price: Number(item.price),
-      quantity: Number(item.quantity)
-    }));
+    // Re-read live prices + hidden cost so every order records its exact profit
+    const ids = user.cart.map(i => i.productId);
+    const dbProducts = await Product.find({ _id: { $in: ids } }).select("+costPrice +sourceUrl");
+    const byId = Object.fromEntries(dbProducts.map(p => [String(p._id), p]));
 
-    const totalAmount = products.reduce(
-      (sum, p) => sum + p.price * p.quantity,
-      0
-    );
+    const products = user.cart
+      .filter(item => byId[item.productId])
+      .map(item => {
+        const p = byId[item.productId];
+        return {
+          _id: item.productId,
+          title: p.title,
+          price: Number(p.price),
+          quantity: Number(item.quantity),
+          image: p.images?.[0],
+          size: item.size || "",
+          color: item.color || "",
+          costPrice: p.costPrice ?? p.wholesalePrice ?? null,
+          sourceUrl: p.sourceUrl || null
+        };
+      });
+    if (!products.length) return res.status(400).json({ message: "Products in your cart are no longer available" });
+
+    const totalAmount = products.reduce((sum, p) => sum + p.price * p.quantity, 0);
+    const totalCost = products.reduce((sum, p) => sum + (p.costPrice ?? p.price) * p.quantity, 0);
 
     // ✅ CREATE ORDER FIRST (Pending)
     const order = await Order.create({
@@ -1163,6 +1202,8 @@ app.post("/api/checkout", auth, async (req, res) => {
       products,
       address,
       totalAmount,
+      totalCost,
+      profit: Math.round((totalAmount - totalCost) * 100) / 100,
       status: "Pending",
       paymentId: null
     });
@@ -1307,15 +1348,134 @@ app.get("/api/admin/stats", auth, adminAuth, async (req, res) => {
     ]);
 
     const pendingOrders = await Order.countDocuments({ status: "Pending" });
+    const profitAgg = await Order.aggregate([
+      { $match: { status: { $ne: "Pending" } } },
+      { $group: { _id: null, profit: { $sum: "$profit" }, revenue: { $sum: "$totalAmount" } } }
+    ]);
+    const importedProducts = await Product.countDocuments({ sourceUrl: { $ne: null } });
     res.json({
       totalUsers,
       totalOrders,
       totalRevenue: totalRevenue[0]?.sum || 0,
-      pendingOrders
+      pendingOrders,
+      totalProfit: profitAgg[0]?.profit || 0,
+      confirmedRevenue: profitAgg[0]?.revenue || 0,
+      importedProducts
     });
   } catch (error) {
     console.error(error);
     res.status(500).json({ message: "Failed to fetch stats" });
+  }
+});
+
+/* ================= RESELLER: IMPORT FROM LINK ================= */
+const MARGIN_MIN = Number(process.env.MARGIN_MIN || 20);
+const MARGIN_MAX = Number(process.env.MARGIN_MAX || 30);
+const sellingPrice = (cost, margin) => Math.ceil(cost * (1 + margin / 100));
+
+// Admin product list including hidden reseller fields
+app.get("/api/admin/products", auth, adminAuth, async (req, res) => {
+  try {
+    const { search } = req.query;
+    const filter = search ? { title: { $regex: search, $options: "i" } } : {};
+    res.json(await Product.find(filter).select("+costPrice +marginPercent +sourceUrl +sourcePlatform").sort({ createdAt: -1 }));
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ message: "Failed to fetch products" });
+  }
+});
+
+// Step 1 — paste a link, get the extracted product back (nothing is saved yet)
+app.post("/api/admin/import/preview", auth, adminAuth, async (req, res) => {
+  try {
+    const { url, html, images, h1, price, mrp } = req.body;
+    const data = await importFromUrl(url, { html, images, h1, price, mrp });
+    const existing = await Product.findOne({ sourceUrl: data.sourceUrl }).select("_id title");
+    res.json({ ...data, marginMin: MARGIN_MIN, marginMax: MARGIN_MAX, alreadyImported: existing || null });
+  } catch (error) {
+    console.error("IMPORT PREVIEW:", error.message);
+    res.status(422).json({ message: error.message, blocked: !!error.blocked, partial: error.partial || null, marginMin: MARGIN_MIN, marginMax: MARGIN_MAX });
+  }
+});
+
+// Step 2 — publish with a margin; the selling price is computed server-side
+app.post("/api/admin/import/publish", auth, adminAuth, async (req, res) => {
+  try {
+    const b = req.body;
+    const cost = Number(b.costPrice);
+    if (!b.title || !cost || cost <= 0) return res.status(400).json({ message: "Title and supplier price are required" });
+    const margin = Math.min(MARGIN_MAX, Math.max(MARGIN_MIN, Number(b.marginPercent) || MARGIN_MIN));
+    const price = sellingPrice(cost, margin);
+
+    let images = (Array.isArray(b.images) ? b.images : []).filter(Boolean).slice(0, 8);
+    // Copy supplier images to our Cloudinary so they never break or reveal the source
+    if (b.rehostImages !== false) {
+      images = await Promise.all(images.map(async (src) => {
+        if (String(src).includes("res.cloudinary.com")) return src;
+        try {
+          const up = await cloudinary.uploader.upload(src, { folder: "imported" });
+          return up.secure_url;
+        } catch (e) {
+          console.error("Rehost failed, keeping original:", e.message);
+          return src;
+        }
+      }));
+    }
+
+    if (b.category) {
+      const exists = await Category.findOne({ name: b.category });
+      if (!exists) await Category.create({ name: b.category, subcategories: b.subcategory ? [b.subcategory] : [] });
+      else if (b.subcategory && !exists.subcategories.includes(b.subcategory)) {
+        exists.subcategories.push(b.subcategory);
+        await exists.save();
+      }
+    }
+
+    const doc = {
+      title: String(b.title).slice(0, 200),
+      description: b.description || "",
+      images,
+      category: b.category || "",
+      subcategory: b.subcategory || "",
+      stock: Number(b.stock) || 100,
+      sizes: Array.isArray(b.sizes) ? b.sizes.filter(Boolean) : [],
+      colors: Array.isArray(b.colors) ? b.colors.filter(Boolean) : [],
+      price,
+      mrp: Number(b.mrp) > price ? Number(b.mrp) : null,
+      wholesalePrice: cost,
+      costPrice: cost,
+      marginPercent: margin,
+      sourceUrl: b.sourceUrl || null,
+      sourcePlatform: b.sourcePlatform || null,
+    };
+
+    const product = b.productId
+      ? await Product.findByIdAndUpdate(b.productId, doc, { new: true })
+      : await Product.create(doc);
+    res.json({ success: true, product, price, profitPerUnit: price - cost, margin });
+  } catch (error) {
+    console.error("IMPORT PUBLISH:", error);
+    res.status(500).json({ message: "Failed to publish product", detail: error.message });
+  }
+});
+
+// Change the margin on an existing product (clamped to 20–30%)
+app.patch("/api/admin/products/:id/margin", auth, adminAuth, async (req, res) => {
+  try {
+    const p = await Product.findById(req.params.id).select("+costPrice +marginPercent");
+    if (!p) return res.status(404).json({ message: "Product not found" });
+    const cost = Number(req.body.costPrice) || p.costPrice || p.wholesalePrice;
+    if (!cost) return res.status(400).json({ message: "This product has no supplier price set" });
+    const margin = Math.min(MARGIN_MAX, Math.max(MARGIN_MIN, Number(req.body.marginPercent) || MARGIN_MIN));
+    p.costPrice = cost;
+    p.wholesalePrice = cost;
+    p.marginPercent = margin;
+    p.price = sellingPrice(cost, margin);
+    await p.save();
+    res.json({ success: true, price: p.price, margin });
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ message: "Failed to update margin" });
   }
 });
 
