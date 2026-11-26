@@ -311,7 +311,10 @@ async function importFromUrl(rawUrl, opts = {}) {
 
   let page = { ok: true, status: 200, body: "" };
   if (fromBrowser) {
-    parseHtml(result, opts.html, u.href);
+    // Structured data first, then what's visible on the page (the h1 is a better title
+    // than the shortened <title> tag), and meta tags only as the last resort.
+    merge(result, fromJsonLd(opts.html, u.href), "json-ld");
+    merge(result, fromNextData(opts.html, u.href), "next-data");
     // Visible-page fallbacks the bookmarklet reads from the DOM (h1 + first ₹ amounts)
     merge(result, {
       title: typeof opts.h1 === "string" ? stripHtml(opts.h1).slice(0, 200) : "",
@@ -319,8 +322,9 @@ async function importFromUrl(rawUrl, opts = {}) {
       mrp: toNum(opts.mrp) > toNum(opts.price) ? toNum(opts.mrp) : null,
       images: Array.isArray(opts.images) ? opts.images.slice(0, 12).map((i) => absUrl(i, u.href)) : [],
       colors: [],
-      sizes: [],
+      sizes: Array.isArray(opts.sizes) ? opts.sizes.filter((s) => typeof s === "string").map((s) => s.trim().slice(0, 20)).slice(0, 15) : [],
     }, "page-text");
+    merge(result, fromMeta(opts.html, u.href), "meta");
     result.extractedFrom.push("browser");
   } else {
     merge(result, await tryShopify(u), "shopify");

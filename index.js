@@ -1388,8 +1388,8 @@ app.get("/api/admin/products", auth, adminAuth, async (req, res) => {
 // Step 1 — paste a link, get the extracted product back (nothing is saved yet)
 app.post("/api/admin/import/preview", auth, adminAuth, async (req, res) => {
   try {
-    const { url, html, images, h1, price, mrp } = req.body;
-    const data = await importFromUrl(url, { html, images, h1, price, mrp });
+    const { url, html, images, h1, price, mrp, sizes } = req.body;
+    const data = await importFromUrl(url, { html, images, h1, price, mrp, sizes });
     const existing = await Product.findOne({ sourceUrl: data.sourceUrl }).select("_id title");
     res.json({ ...data, marginMin: MARGIN_MIN, marginMax: MARGIN_MAX, alreadyImported: existing || null });
   } catch (error) {
